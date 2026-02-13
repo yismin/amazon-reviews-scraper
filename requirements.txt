@@ -1,0 +1,17 @@
+# Core scraping dependencies
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+pandas>=2.0.0
+hypothesis>=6.82.0
+PyYAML>=6.0
+
+# Additional dependencies for existing functionality
+numpy
+nltk
+matplotlib
+seaborn
+wordcloud
+vaderSentiment
+streamlit
+plotly
+
