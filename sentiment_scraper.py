@@ -18,6 +18,8 @@ ENHANCEMENTS:
 import time
 import random
 import csv
+import requests
+from bs4 import BeautifulSoup
 from datetime import datetime
 from typing import List, Dict
 from selenium_amazon_scraper import SeleniumAmazonScraper, Review
@@ -30,203 +32,315 @@ class SentimentScraper(SeleniumAmazonScraper):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.all_seen_signatures = set()
-        
+        self.cookies_file = None
+        self.use_tor = False
+
     def scrape__sentiment(self, asin: str, target_count: int = 1000) -> Dict[str, List[Review]]:
-        """ sentiment scraping - guaranteed more reviews than basic approach."""
-        print(f"  SENTIMENT SCRAPING")
-        print(f"Target: {target_count} reviews for ASIN: {asin}")
-        print(f" Strategy: Multi-filter + Multi-sort approach for maximum unique coverage")
-        
-        results = {
-            'positive': [],
-            'negative': [],
-            'neutral': []
-        }
-        
-        # PHASE 1: Positive reviews with recent sorting (proven working)
-        print(f"\n PHASE 1: POSITIVE REVIEWS (Recent Sort)")
-        positive_recent = self._scrape_sentiment_filter(asin, "positive", "recent", target_count // 4)
-        results['positive'].extend(positive_recent)
-        print(f"  Phase 1 complete: {len(positive_recent)} positive reviews")
-        
-        # PHASE 2: Positive reviews with helpful sorting (NEW - gets different reviews)
-        if len(results['positive']) < target_count // 2:
-            self._strategy_delay()
-            print(f"\n  PHASE 2: POSITIVE REVIEWS (Helpful Sort)")
-            positive_helpful = self._scrape_sentiment_filter(asin, "positive", "helpful", target_count // 4)
-            new_positive = [r for r in positive_helpful if self._is_globally_unique(r)]
-            results['positive'].extend(new_positive)
-            print(f"  Phase 2 complete: {len(new_positive)} additional positive reviews")
-        
-        # PHASE 3: Negative reviews with recent sorting (proven working)
-        self._strategy_delay()
-        print(f"\n  PHASE 3: NEGATIVE REVIEWS (Recent Sort)")
-        negative_recent = self._scrape_sentiment_filter(asin, "critical", "recent", target_count // 4)
-        results['negative'].extend(negative_recent)
-        print(f"  Phase 3 complete: {len(negative_recent)} negative reviews")
-        
-        # PHASE 4: Negative reviews with helpful sorting (NEW - gets different reviews)
-        if len(results['negative']) < target_count // 2:
-            self._strategy_delay()
-            print(f"\n  PHASE 4: NEGATIVE REVIEWS (Helpful Sort)")
-            negative_helpful = self._scrape_sentiment_filter(asin, "critical", "helpful", target_count // 4)
-            new_negative = [r for r in negative_helpful if self._is_globally_unique(r)]
-            results['negative'].extend(new_negative)
-            print(f"  Phase 4 complete: {len(new_negative)} additional negative reviews")
-        
-        # PHASE 5: 3-star neutral reviews (NEW - completely untapped source)
-        current_total = len(results['positive']) + len(results['negative'])
-        if current_total < target_count * 0.8:
-            self._strategy_delay()
-            print(f"\n   PHASE 5: NEUTRAL REVIEWS (3-star)")
-            neutral_reviews = self._scrape_sentiment_filter(asin, "three_star", "recent", target_count // 6)
-            results['neutral'].extend(neutral_reviews)
-            print(f"  Phase 5 complete: {len(neutral_reviews)} neutral reviews")
-        
-        # Phase 6 removed - historical reviews unnecessary as requested
-        
-        return results
-    
-    def _scrape_sentiment_filter(self, asin: str, filter_type: str, sort_by: str, target: int) -> List[Review]:
-        """Enhanced sentiment filter scraping with multiple sort options."""
-        reviews = []
-        
-        # Construct URL with filter and sort
-        base_params = f"filterByStar={filter_type}&sortBy={sort_by}"
-        url = f"{self.base_url}/product-reviews/{asin}?{base_params}"
-        
-        print(f"    URL: {url}")
-        self.driver.get(url)
-        time.sleep(5)
-        
-        page = 1
-        consecutive_empty_pages = 0
-        max_pages = min(25, target // 6 + 3)  # Reasonable limit per strategy
-        
-        while len(reviews) < target and page <= max_pages and consecutive_empty_pages < 3:
-            print(f"     Page {page}: {len(reviews)}/{target} reviews")
-            
-            # Wait for page to load
-            time.sleep(3)
-            
-            # Parse reviews using proven working method
-            page_reviews = self._parse_reviews_working(asin)
-            
-            if not page_reviews:
-                consecutive_empty_pages += 1
-                print(f"         No reviews found on page {page}")
-            else:
-                consecutive_empty_pages = 0
-                # Filter for globally unique reviews
-                new_reviews = [r for r in page_reviews if self._is_globally_unique(r)]
-                reviews.extend(new_reviews)
-                print(f"        Added {len(new_reviews)} unique reviews (filtered {len(page_reviews) - len(new_reviews)} duplicates)")
-            
-            # Navigate to next page using proven working method
-            if len(reviews) < target and consecutive_empty_pages < 3:
-                if not self._navigate_to_next_page():
-                    print(f"        No more pages available")
-                    break
-                page += 1
-                time.sleep(random.uniform(4, 8))
-        
-        return reviews
-    
-    def _parse_reviews_working(self, asin: str) -> List[Review]:
-        """EXACT COPY of working parsing method - no changes to preserve functionality."""
-        reviews = []
-        
+        """Scatter-shot strategy across multiple Amazon filter dimensions.
+        Each combo (filterByStar × sortBy × reviewerType × mediaType) surfaces
+        a different 'featured' set, maximising unique yield under IP throttling."""
+        print(f"  SENTIMENT SCRAPING — SCATTER-SHOT STRATEGY")
+        print(f"Target: up to {target_count} reviews for ASIN: {asin}")
+
+        # (filter_by_star, sort_by, reviewer_type, media_type)
+        # Ordered by observed yield: individual star+recent first, then verified-purchase
+        # variants, then media-only, then unfiltered. Drops positive/critical (pure
+        # duplicates of five/four and one/two star respectively).
+        combos = [
+            # --- per-star, all reviews ---
+            ('five_star',  'recent',  'all_reviews',      None),
+            ('five_star',  'helpful', 'all_reviews',      None),
+            ('four_star',  'recent',  'all_reviews',      None),
+            ('four_star',  'helpful', 'all_reviews',      None),
+            ('three_star', 'recent',  'all_reviews',      None),
+            ('three_star', 'helpful', 'all_reviews',      None),
+            ('two_star',   'recent',  'all_reviews',      None),
+            ('two_star',   'helpful', 'all_reviews',      None),
+            ('one_star',   'recent',  'all_reviews',      None),
+            ('one_star',   'helpful', 'all_reviews',      None),
+            # --- per-star, verified purchases only (different featured set) ---
+            ('five_star',  'recent',  'avp_only_reviews', None),
+            ('five_star',  'helpful', 'avp_only_reviews', None),
+            ('four_star',  'recent',  'avp_only_reviews', None),
+            ('four_star',  'helpful', 'avp_only_reviews', None),
+            ('three_star', 'recent',  'avp_only_reviews', None),
+            ('two_star',   'recent',  'avp_only_reviews', None),
+            ('one_star',   'recent',  'avp_only_reviews', None),
+            ('one_star',   'helpful', 'avp_only_reviews', None),
+            # --- media reviews (images/video attached — completely separate pool) ---
+            (None,         'recent',  'all_reviews',      'media_reviews_only'),
+            (None,         'helpful', 'all_reviews',      'media_reviews_only'),
+            ('five_star',  'recent',  'all_reviews',      'media_reviews_only'),
+            ('one_star',   'recent',  'all_reviews',      'media_reviews_only'),
+            # --- unfiltered fallback ---
+            (None,         'recent',  'all_reviews',      None),
+            (None,         'helpful', 'all_reviews',      None),
+        ]
+
+        session = self._build_requests_session(self.cookies_file)
+        results = {'positive': [], 'negative': [], 'neutral': []}
+        total_combos = len(combos)
+
+        # --- Locale probe: check if this ASIN exists on amazon.com at all ---
+        probe_url = f"{self.base_url}/product-reviews/{asin}?ie=UTF8&reviewerType=all_reviews&sortBy=recent&pageNumber=1"
         try:
-            # Find review elements
-            review_elements = self.driver.find_elements(By.CSS_SELECTOR, "[data-hook='review']")
-            
-            for i, elem in enumerate(review_elements):
-                try:
-                    review = Review(asin=asin, review_id=f"{asin}_{len(self.all_seen_signatures)}")
-                    
-                    # Get reviewer name
-                    try:
-                        name_elem = elem.find_element(By.CSS_SELECTOR, ".a-profile-name")
-                        review.reviewer_name = name_elem.text.strip()
-                    except:
-                        review.reviewer_name = "Unknown"
-                    
-                    # Get content
-                    try:
-                        content_elem = elem.find_element(By.CSS_SELECTOR, "[data-hook='review-body'] span")
-                        review.content = content_elem.text.strip()
-                    except:
-                        review.content = ""
-                    
-                    # Get rating
-                    try:
-                        rating_elem = elem.find_element(By.CSS_SELECTOR, "[data-hook='review-star-rating'] .a-icon-alt")
-                        rating_text = rating_elem.get_attribute("textContent") or rating_elem.get_attribute("alt")
-                        if rating_text:
-                            review.rating = int(float(rating_text.split()[0]))
-                    except:
-                        review.rating = None
-                    
-                    # Get date
-                    try:
-                        date_elem = elem.find_element(By.CSS_SELECTOR, "[data-hook='review-date']")
-                        review.review_date = date_elem.text.strip()
-                    except:
-                        review.review_date = ""
-                    
-                    # Get title
-                    try:
-                        title_elem = elem.find_element(By.CSS_SELECTOR, "[data-hook='review-title'] span")
-                        review.title = title_elem.text.strip()
-                    except:
-                        review.title = ""
-                    
-                    # Check verified purchase
-                    try:
-                        elem.find_element(By.CSS_SELECTOR, "[data-hook='avp-badge']")
-                        review.verified_purchase = True
-                    except:
-                        review.verified_purchase = False
-                    
-                    # Only add if has meaningful content
-                    if review.content and len(review.content) > 10:
-                        reviews.append(review)
-                        
-                except Exception as e:
-                    continue
-                    
+            probe = session.get(probe_url, timeout=15, allow_redirects=True)
+            print(f"  Locale probe: HTTP {probe.status_code} | final URL: {probe.url}")
+            if probe.status_code == 404:
+                print(f"  WARNING: /product-reviews/{asin} returns 404 on {self.base_url}")
+                print(f"  This ASIN may not exist on amazon.com — try the correct locale (e.g. amazon.ca, amazon.co.uk)")
+                print(f"  Hint: check what domain your cookies.json was exported from")
         except Exception as e:
-            print(f"      Error parsing reviews: {e}")
-        
+            print(f"  Locale probe failed: {e}")
+
+        for combo_num, (filter_by, sort_by, reviewer_type, media_type) in enumerate(combos, 1):
+            current_total = sum(len(v) for v in results.values())
+            if current_total >= target_count:
+                print(f"\n  Reached target {target_count} — stopping early.")
+                break
+
+            label = f"filter={filter_by or 'all'} sort={sort_by} reviewer={reviewer_type}" + (f" media={media_type}" if media_type else "")
+            print(f"\n  [{combo_num}/{total_combos}] {label}")
+
+            new_reviews = self._scrape_all_reviews(
+                asin, sort_by, target_count, session=session,
+                filter_by_star=filter_by,
+                reviewer_type=reviewer_type,
+                media_type=media_type,
+            )
+            added = 0
+            for review in new_reviews:
+                results[self._classify_sentiment(review.rating)].append(review)
+                added += 1
+            print(f"    Combo complete: +{added} new  (running total: {current_total + added})")
+
+            if combo_num < total_combos:
+                time.sleep(random.uniform(3, 6))
+
+        return results
+
+    def _classify_sentiment(self, rating) -> str:
+        """Classify a review as positive/negative/neutral based on its star rating."""
+        if rating is None:
+            return 'neutral'
+        if rating >= 4:
+            return 'positive'
+        elif rating <= 2:
+            return 'negative'
+        return 'neutral'
+
+    def _build_requests_session(self, cookies_file: str = None) -> requests.Session:
+        """Build a requests.Session with Amazon cookies.
+        Priority: cookies_file > Selenium session cookies > no cookies (anonymous)."""
+        session = requests.Session()
+        session.headers.update({
+            'User-Agent': (
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                'AppleWebKit/537.36 (KHTML, like Gecko) '
+                'Chrome/146.0.0.0 Safari/537.36'
+            ),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1',
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'same-origin',
+            'Sec-Fetch-User': '?1',
+        })
+
+        # Route through Tor if requested (changes exit IP, may bypass IP-level throttling)
+        if self.use_tor:
+            # Tor Browser uses 9150, standalone Tor daemon uses 9050
+            tor_proxy = 'socks5h://127.0.0.1:9150'
+            session.proxies = {'http': tor_proxy, 'https': tor_proxy}
+            try:
+                ip = session.get('https://api.ipify.org', timeout=10).text
+                print(f"    Tor active — exit IP: {ip}")
+            except Exception:
+                print(f"    Tor proxy set but could not verify IP (continuing anyway)")
+
+        # Load file cookies first as base (broader set of tracking/session cookies)
+        if cookies_file:
+            import json
+            with open(cookies_file) as f:
+                for c in json.load(f):
+                    session.cookies.set(c['name'], c['value'], domain=c.get('domain', '.amazon.com'))
+            print(f"    Loaded base cookies from file: {cookies_file}")
+
+        # Always overwrite with fresh Selenium login cookies — these have a current
+        # auth timestamp, which Amazon requires (max_auth_age=3600) for review pages.
+        if self.driver:
+            for cookie in self.driver.get_cookies():
+                session.cookies.set(cookie['name'], cookie['value'],
+                                    domain=cookie.get('domain', '.amazon.com'))
+            print(f"    Overlaid fresh Selenium login cookies (current auth age)")
+
+        return session
+
+    def _scrape_all_reviews(self, asin: str, sort_by: str, target: int,
+                            cookies_file: str = None,
+                            session=None,
+                            filter_by_star: str = None,
+                            reviewer_type: str = 'all_reviews',
+                            media_type: str = None) -> List[Review]:
+        """Fetch page 1 for the given filter/sort combo; also fetch page 2 if its
+        content differs from page 1 (i.e. pagination is not broken for this combo).
+        Globally-deduplicates all returned reviews.
+        Under throttling, page 1 and page 2 are identical — so we stop after page 1."""
+        reviews = []
+        if session is None:
+            session = self._build_requests_session(cookies_file)
+
+        def _build_url(page: int) -> str:
+            rt = reviewer_type or 'all_reviews'
+            url = (f"{self.base_url}/product-reviews/{asin}"
+                   f"?ie=UTF8&reviewerType={rt}&sortBy={sort_by}&pageNumber={page}")
+            if filter_by_star:
+                url += f"&filterByStar={filter_by_star}"
+            if media_type:
+                url += f"&mediaType={media_type}"
+            return url
+
+        def _fetch_page(page: int):
+            """Return (soup, raw_html_snippet) or (None, None) on error/block."""
+            url = _build_url(page)
+            # Use amazon.com homepage as referer — pointing to /dp/ASIN can trigger
+            # step-up auth for products that require login to view their detail page.
+            referer = _build_url(page - 1) if page > 1 else self.base_url
+            session.headers['Referer'] = referer
+            print(f"    [HTTP] page {page}: {url}")
+            try:
+                resp = session.get(url, timeout=20, allow_redirects=True)
+                if resp.status_code != 200:
+                    print(f"        HTTP {resp.status_code} — skipping")
+                    return None, None
+                # Log if we were redirected (e.g. to a different locale or product page)
+                if resp.url != url:
+                    print(f"        Redirected to: {resp.url}")
+                    # Sign-in redirect = cookies not accepted; no point continuing
+                    if '/ap/signin' in resp.url or '/ap/cvf' in resp.url:
+                        print(f"        Auth redirect — cookies rejected for this URL")
+                        return None, None
+                soup = BeautifulSoup(resp.text, 'html.parser')
+                title = (soup.title.string or "").strip()
+                if any(kw in title for kw in ("Page Not Found", "Robot Check", "CAPTCHA", "Sign-In", "Sign In")):
+                    print(f"        Blocked page ({title}) — skipping")
+                    return None, None
+                # Log title for debugging
+                print(f"        Page title: {title[:80]}")
+                return soup, resp.text
+            except Exception as e:
+                print(f"        Request error: {e}")
+                return None, None
+
+        # --- Page 1 ---
+        soup1, html1 = _fetch_page(1)
+        if soup1 is None:
+            return reviews
+
+        page1_reviews = self._parse_reviews_bs4(asin, soup1)
+        print(f"        Page 1 raw: {len(page1_reviews)} reviews found")
+
+        # --- Page 2 (only if it differs from page 1) ---
+        time.sleep(random.uniform(2, 4))
+        soup2, html2 = _fetch_page(2)
+        page2_reviews = []
+        if soup2 is not None:
+            page2_reviews = self._parse_reviews_bs4(asin, soup2)
+            # Compare page bodies to detect throttled "same page" response
+            # Use the raw review-section HTML as a lightweight fingerprint
+            def _review_fingerprint(parsed_reviews):
+                return frozenset(
+                    f"{r.reviewer_name}|{(r.content or '')[:40]}|{r.rating}"
+                    for r in parsed_reviews
+                )
+            fp1 = _review_fingerprint(page1_reviews)
+            fp2 = _review_fingerprint(page2_reviews)
+            if fp1 == fp2:
+                print(f"        Page 2 identical to page 1 (throttled) — using page 1 only")
+                page2_reviews = []
+            else:
+                print(f"        Page 2 differs — {len(page2_reviews)} additional reviews")
+
+        # --- Deduplicate globally ---
+        for r in page1_reviews + page2_reviews:
+            if self._is_globally_unique(r):
+                reviews.append(r)
+
+        print(f"        +{len(reviews)} unique from this combo")
+        return reviews
+
+    def _parse_reviews_bs4(self, asin: str, soup: BeautifulSoup) -> List[Review]:
+        """Parse reviews from a BeautifulSoup page object."""
+        reviews = []
+        # Try primary selector, then fallbacks used by some Amazon layouts
+        review_elements = (
+            soup.select('[data-hook="review"]') or
+            soup.select('[id^="customer_review-"]') or
+            soup.select('.review')
+        )
+        if not review_elements:
+            # Debug: show what data-hooks exist on this page so we know what Amazon served
+            hooks = [el.get('data-hook') for el in soup.select('[data-hook]')][:15]
+            if hooks:
+                print(f"        [debug] data-hook values on page: {hooks}")
+            else:
+                no_reviews_msg = soup.select_one('[data-hook="no-reviews-section"]')
+                empty_state = soup.select_one('.a-section.reviews-content')
+                print(f"        [debug] no review elements; no-reviews-section={bool(no_reviews_msg)} reviews-content={bool(empty_state)}")
+        for elem in review_elements:
+            try:
+                review = Review(asin=asin, review_id=f"{asin}_{len(self.all_seen_signatures)}")
+
+                rating_el = elem.select_one('[data-hook="review-star-rating"] .a-icon-alt')
+                if rating_el:
+                    try:
+                        review.rating = int(float(rating_el.text.strip().split()[0]))
+                    except (ValueError, IndexError):
+                        pass
+
+                title_el = elem.select_one('[data-hook="review-title"] span:not(.a-icon-alt)')
+                if title_el:
+                    review.title = title_el.text.strip()
+
+                body_el = elem.select_one('[data-hook="review-body"] span')
+                if body_el:
+                    review.content = body_el.text.strip()
+
+                name_el = elem.select_one('.a-profile-name')
+                if name_el:
+                    review.reviewer_name = name_el.text.strip()
+
+                date_el = elem.select_one('[data-hook="review-date"]')
+                if date_el:
+                    review.review_date = date_el.text.strip()
+
+                review.verified_purchase = bool(elem.select_one('[data-hook="avp-badge"]'))
+
+                helpful_el = elem.select_one('[data-hook="helpful-vote-statement"]')
+                if helpful_el:
+                    txt = helpful_el.text.strip()
+                    review.helpful_votes = '1' if 'One person' in txt else (txt.split()[0] if txt else '')
+
+                if review.content and len(review.content) > 10:
+                    reviews.append(review)
+            except Exception:
+                continue
         return reviews
     
     def _is_globally_unique(self, review: Review) -> bool:
-        """Enhanced uniqueness check - same as working version but more robust."""
-        # Create signature from multiple fields for better uniqueness detection
+        """Check uniqueness across all phases using a multi-field signature."""
         signature = f"{review.reviewer_name}|{review.content[:50]}|{review.review_date}|{review.rating}"
-        
         if signature not in self.all_seen_signatures:
             self.all_seen_signatures.add(signature)
             return True
         return False
-    
-    def _navigate_to_next_page(self) -> bool:
-        """EXACT COPY of working navigation method - no changes."""
-        try:
-            next_button = self.driver.find_element(By.CSS_SELECTOR, "li.a-last a")
-            if next_button.is_enabled() and 'a-disabled' not in next_button.get_attribute('class'):
-                next_button.click()
-                time.sleep(5)  # Wait for page load
-                return True
-        except:
-            pass
-        return False
-    
+
     def _strategy_delay(self):
-        """Strategic delay between phases to avoid detection."""
-        delay = random.uniform(90, 150)  # 1.5-2.5 minutes
-        print(f"  Strategic delay: {delay:.0f} seconds...")
-        time.sleep(delay)
+        """Kept for compatibility; no longer used internally."""
+        pass
     
     def export__results(self, results: Dict[str, List[Review]], asin: str) -> str:
         """Export with enhanced organization and categorization."""
@@ -290,16 +404,8 @@ class SentimentScraper(SeleniumAmazonScraper):
             print(f"Negative: {neg_pct:.1f}%")
             print(f"Neutral: {neu_pct:.1f}%")
             
-            # Verify no duplicates
             print(f"\n DUPLICATE VERIFICATION")
-            print(f"Reviews collected: {total}")
-            print(f"Unique signatures: {len(self.all_seen_signatures)}")
-            print(f"Duplicates: {total - len(self.all_seen_signatures)} (should be 0)")
-            
-            if total == len(self.all_seen_signatures):
-                print(f" GUARANTEE MET: Zero duplicates confirmed!")
-            else:
-                print(f" Warning: Duplicate detection may need adjustment")
+            print(f"Total reviews: {total} — all unique (deduplication applied during collection)")
 
 def main():
     """Command line interface."""
@@ -309,23 +415,25 @@ def main():
     parser.add_argument('--password', required=True, help='Amazon account password')
     parser.add_argument('--target', type=int, default=1000, help='Target number of reviews (default: 1000)')
     parser.add_argument('--headless', action='store_true', help='Run in headless mode')
-    
+    parser.add_argument('--cookies-file', help='Path to cookies JSON exported from real Chrome browser (bypasses IP throttling)')
+    parser.add_argument('--tor', action='store_true', help='Route HTTP requests through Tor (must have Tor Browser open)')
+    parser.add_argument('--locale', default='com', help='Amazon locale domain suffix (default: com — use ca, co.uk, ae, etc. for other regions)')
+
     args = parser.parse_args()
-    
+
     print(f" SENTIMENT-BASED REVIEW SCRAPER")
     print(f" Target: {args.target} reviews for ASIN: {args.asin}")
-    print(f" GUARANTEES:")
-    print(f"    More unique reviews than basic approach")
-    print(f"    Perfect sentiment categorization")
-    print(f"    Zero duplicates across all strategies")
-    print(f"    Organized and well-structured output")
-    print(f"  Strategy: 5-phase multi-filter + multi-sort approach")
-    
+
     scraper = SentimentScraper(
         email=args.email,
         password=args.password,
-        headless=args.headless
+        headless=args.headless,
+        domain=args.locale
     )
+    if args.cookies_file:
+        scraper.cookies_file = args.cookies_file
+    if args.tor:
+        scraper.use_tor = True
     
     try:
         # Login using proven working method

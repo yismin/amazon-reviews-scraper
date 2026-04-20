@@ -58,56 +58,79 @@ class SeleniumAmazonScraper:
         self.debug_mode = not headless  # Enable debug mode when not headless
         
     def _setup_driver(self):
-        """Set up Chrome WebDriver with realistic options."""
+        """Set up Chrome WebDriver. Uses undetected_chromedriver + selenium_stealth if available."""
         print("🔧 Setting up Chrome WebDriver...")
-        
-        chrome_options = Options()
-        
-        if self.headless:
-            chrome_options.add_argument("--headless")
-            print("Running in headless mode")
-        else:
-            print("Running with visible browser window")
-        
-        # Make browser look more realistic
-        chrome_options.add_argument("--no-sandbox")
-        chrome_options.add_argument("--disable-dev-shm-usage")
-        chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-        chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        chrome_options.add_experimental_option('useAutomationExtension', False)
-        
-        # Set realistic user agent
-        chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        
-        # Set window size
-        chrome_options.add_argument("--window-size=1920,1080")
-        
-        # Add more anti-detection measures
-        chrome_options.add_argument("--disable-web-security")
-        chrome_options.add_argument("--allow-running-insecure-content")
-        chrome_options.add_argument("--disable-extensions")
-        
+
+        # Try undetected_chromedriver first — patches the binary so Amazon can't fingerprint it
         try:
+            import undetected_chromedriver as uc
+
+            options = uc.ChromeOptions()
+            if self.headless:
+                options.add_argument("--headless=new")
+                print("Running in headless mode")
+            else:
+                print("Running with visible browser window")
+            options.add_argument("--window-size=1920,1080")
+            options.add_argument("--no-sandbox")
+            options.add_argument("--disable-dev-shm-usage")
+            options.add_argument("--lang=en-US,en")
+
+            self.driver = uc.Chrome(options=options, version_main=146)
+
+            try:
+                from selenium_stealth import stealth
+                stealth(
+                    self.driver,
+                    languages=["en-US", "en"],
+                    vendor="Google Inc.",
+                    platform="Win32",
+                    webgl_vendor="Intel Inc.",
+                    renderer="Intel Iris OpenGL Engine",
+                    fix_hairline=True,
+                )
+                print("Stealth mode active")
+            except ImportError:
+                pass
+
+            print("Chrome WebDriver initialized (undetected mode)")
+            return True
+
+        except ImportError:
+            print("undetected_chromedriver not found — falling back to standard ChromeDriver")
+            print("Run: pip install undetected-chromedriver selenium-stealth  for better results")
+
+        # Standard ChromeDriver fallback
+        try:
+            chrome_options = Options()
+            if self.headless:
+                chrome_options.add_argument("--headless")
+                print("Running in headless mode")
+            else:
+                print("Running with visible browser window")
+
+            chrome_options.add_argument("--no-sandbox")
+            chrome_options.add_argument("--disable-dev-shm-usage")
+            chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+            chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+            chrome_options.add_experimental_option('useAutomationExtension', False)
+            chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            chrome_options.add_argument("--window-size=1920,1080")
+            chrome_options.add_argument("--disable-extensions")
+
             print(" Setting up ChromeDriver...")
             service = Service(ChromeDriverManager().install())
             self.driver = webdriver.Chrome(service=service, options=chrome_options)
-            
-            # Execute script to hide automation indicators
+
             self.driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-            
-            # Set additional properties to look more human
             self.driver.execute_script("""
-                Object.defineProperty(navigator, 'plugins', {
-                    get: () => [1, 2, 3, 4, 5]
-                });
-                Object.defineProperty(navigator, 'languages', {
-                    get: () => ['en-US', 'en']
-                });
+                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+                Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
             """)
-            
+
             print("Chrome WebDriver initialized successfully")
             return True
-            
+
         except Exception as e:
             print(f" Failed to initialize Chrome WebDriver: {e}")
             return False
